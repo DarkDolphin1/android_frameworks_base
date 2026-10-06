@@ -64,14 +64,22 @@ private fun IconInternal(icon: Icon, modifier: Modifier, tint: Color) {
 
     when (icon) {
         is Icon.Loaded -> {
-            Icon(
-                bitmap = remember(icon.drawable) {
-                    icon.drawable.toBitmap().asImageBitmap()
-                },
-                contentDescription = contentDescription,
-                modifier = modifier,
-                tint = tint,
-            )
+            if (tint == Color.Unspecified) {
+                Image(
+                    painter = rememberDrawablePainter(icon.drawable),
+                    contentDescription = contentDescription,
+                    modifier = modifier,
+                )
+            } else {
+                Icon(
+                    bitmap = remember(icon.drawable) {
+                        icon.drawable.toBitmap().asImageBitmap()
+                    },
+                    contentDescription = contentDescription,
+                    modifier = modifier,
+                    tint = tint,
+                )
+            }
         }
         is Icon.Resource -> {
             val drawable = remember(icon.resId) {

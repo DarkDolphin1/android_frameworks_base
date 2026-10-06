@@ -26,6 +26,7 @@ import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothDevice;
 import android.content.Intent;
+import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.os.HandlerExecutor;
 import android.os.Looper;
@@ -34,9 +35,22 @@ import android.provider.Settings;
 import android.service.quicksettings.Tile;
 import android.text.TextUtils;
 import android.util.Log;
+import android.util.Pair;
 import android.widget.Button;
 
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.drawable.BitmapDrawable;
+import android.net.Uri;
+import android.provider.MediaStore;
+import androidx.annotation.NonNull;
 import androidx.annotation.VisibleForTesting;
+
+import com.android.settingslib.utils.ThreadUtils;
+
+import java.io.InputStream;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import com.android.internal.logging.MetricsLogger;
 import com.android.internal.logging.nano.MetricsProto.MetricsEvent;
@@ -87,6 +101,7 @@ public class BluetoothTile extends QSTileImpl<BooleanState> {
 
     private CachedBluetoothDevice mMetadataRegisteredDevice = null;
     private CachedBluetoothDevice mBatteryCallbackRegisteredDevice = null;
+    private final Map<String, Drawable> mDeviceIconCache = new ConcurrentHashMap<>();
 
     private final Executor mExecutor;
 
@@ -194,11 +209,8 @@ public class BluetoothTile extends QSTileImpl<BooleanState> {
         super.handleSetListening(listening);
 
         if (!listening) {
-            if (refactorBatteryLevelDisplay()) {
-                unregisterBatteryChangedCallback();
-            } else {
-                stopListeningToStaleDeviceMetadata();
-            }
+            unregisterBatteryChangedCallback();
+            stopListeningToStaleDeviceMetadata();
         }
     }
 
@@ -211,16 +223,14 @@ public class BluetoothTile extends QSTileImpl<BooleanState> {
                 transientEnabling || (mController.isBluetoothEnabled() && !transientDisabling);
         final boolean connected = mController.isBluetoothConnected();
         final boolean connecting = mController.isBluetoothConnecting();
+        final List<CachedBluetoothDevice> connectedDevices = mController.getConnectedDevices();
         state.isTransient = transientEnabling || transientDisabling || connecting
                 || mController.getBluetoothState() == BluetoothAdapter.STATE_TURNING_ON
                 || mController.getBluetoothState() == BluetoothAdapter.STATE_TURNING_OFF;
 
         if (!enabled || !connected || state.isTransient) {
-            if (refactorBatteryLevelDisplay()) {
-                unregisterBatteryChangedCallback();
-            } else {
-                stopListeningToStaleDeviceMetadata();
-            }
+            unregisterBatteryChangedCallback();
+            stopListeningToStaleDeviceMetadata();
         }
         state.dualTarget = true;
         state.value = enabled;
@@ -234,7 +244,7 @@ public class BluetoothTile extends QSTileImpl<BooleanState> {
 
         if (enabled) {
             if (connected) {
-                state.icon = maybeLoadResourceIcon(R.drawable.qs_bluetooth_icon_on);
+                state.icon = getConnectedDeviceIcon(connectedDevices);
                 if (!TextUtils.isEmpty(mController.getConnectedDeviceName())) {
                     state.label = mController.getConnectedDeviceName();
                 }
@@ -289,37 +299,55 @@ public class BluetoothTile extends QSTileImpl<BooleanState> {
         List<CachedBluetoothDevice> connectedDevices = mController.getConnectedDevices();
         if (enabled && connected && !connectedDevices.isEmpty()) {
             if (connectedDevices.size() > 1) {
-                if (refactorBatteryLevelDisplay()) {
-                    unregisterBatteryChangedCallback();
-                } else {
-                    stopListeningToStaleDeviceMetadata();
-                }
+                unregisterBatteryChangedCallback();
+                stopListeningToStaleDeviceMetadata();
                 return icuMessageFormat(mContext.getResources(),
                         R.string.quick_settings_hotspot_secondary_label_num_devices,
                         connectedDevices.size());
             }
 
             CachedBluetoothDevice device = connectedDevices.get(0);
+            registerBatteryChangedCallback(device);
+            listenToMetadata(device);
+
+            // Check multi-battery for untethered TWS headsets (Fast Pair)
+            int left = BluetoothDevice.BATTERY_LEVEL_UNKNOWN;
+            int right = BluetoothDevice.BATTERY_LEVEL_UNKNOWN;
+            int caseLevel = BluetoothDevice.BATTERY_LEVEL_UNKNOWN;
+
+            BatteryLevelsInfo batteryLevelsInfo = device.getBatteryLevelsInfo();
+            if (batteryLevelsInfo != null) {
+                left = batteryLevelsInfo.getLeftBatteryLevel();
+                right = batteryLevelsInfo.getRightBatteryLevel();
+                caseLevel = batteryLevelsInfo.getCaseBatteryLevel();
+            }
+            if (left <= BluetoothDevice.BATTERY_LEVEL_UNKNOWN) {
+                left = BluetoothUtils.getIntMetaData(device.getDevice(),
+                        BluetoothDevice.METADATA_UNTETHERED_LEFT_BATTERY);
+            }
+            if (right <= BluetoothDevice.BATTERY_LEVEL_UNKNOWN) {
+                right = BluetoothUtils.getIntMetaData(device.getDevice(),
+                        BluetoothDevice.METADATA_UNTETHERED_RIGHT_BATTERY);
+            }
+            if (caseLevel <= BluetoothDevice.BATTERY_LEVEL_UNKNOWN) {
+                caseLevel = BluetoothUtils.getIntMetaData(device.getDevice(),
+                        BluetoothDevice.METADATA_UNTETHERED_CASE_BATTERY);
+            }
+
+            String multiBatteryStr = formatMultiBatteryString(left, right, caseLevel);
+            if (multiBatteryStr != null) {
+                return multiBatteryStr;
+            }
 
             int batteryLevel = BluetoothDevice.BATTERY_LEVEL_UNKNOWN;
-            if (refactorBatteryLevelDisplay()) {
-                BatteryLevelsInfo batteryLevelsInfo = device.getBatteryLevelsInfo();
-                if (batteryLevelsInfo != null) {
-                    batteryLevel = batteryLevelsInfo.getOverallBatteryLevel();
-                    registerBatteryChangedCallback(device);
-                } else {
-                    unregisterBatteryChangedCallback();
-                }
-            } else {
-                // Use battery level provided by FastPair metadata if available.
-                // If not, fallback to the default battery level from bluetooth.
+            if (batteryLevelsInfo != null) {
+                batteryLevel = batteryLevelsInfo.getOverallBatteryLevel();
+            }
+            if (batteryLevel <= BluetoothDevice.BATTERY_LEVEL_UNKNOWN) {
                 batteryLevel = getMetadataBatteryLevel(device);
-                if (batteryLevel > BluetoothUtils.META_INT_ERROR) {
-                    listenToMetadata(device);
-                } else {
-                    stopListeningToStaleDeviceMetadata();
-                    batteryLevel = device.getMinBatteryLevelWithMemberDevices();
-                }
+            }
+            if (batteryLevel <= BluetoothDevice.BATTERY_LEVEL_UNKNOWN) {
+                batteryLevel = device.getMinBatteryLevelWithMemberDevices();
             }
 
             if (batteryLevel > BluetoothDevice.BATTERY_LEVEL_UNKNOWN) {
@@ -347,6 +375,89 @@ public class BluetoothTile extends QSTileImpl<BooleanState> {
         }
 
         return null;
+    }
+
+    @Nullable
+    private String formatMultiBatteryString(int left, int right, int caseLevel) {
+        final boolean hasLeft = left > BluetoothDevice.BATTERY_LEVEL_UNKNOWN;
+        final boolean hasRight = right > BluetoothDevice.BATTERY_LEVEL_UNKNOWN;
+        final boolean hasCase = caseLevel > BluetoothDevice.BATTERY_LEVEL_UNKNOWN;
+
+        if (!hasLeft && !hasRight && !hasCase) {
+            return null;
+        }
+
+        final StringBuilder sb = new StringBuilder();
+        if (hasLeft) {
+            sb.append("L ").append(Utils.formatPercentage(left));
+        }
+        if (hasRight) {
+            if (sb.length() > 0) sb.append(" \u00b7 ");
+            sb.append("R ").append(Utils.formatPercentage(right));
+        }
+        if (hasCase) {
+            if (sb.length() > 0) sb.append(" \u00b7 ");
+            sb.append("Case ").append(Utils.formatPercentage(caseLevel));
+        }
+
+        return sb.length() > 0 ? sb.toString() : null;
+    }
+
+    @NonNull
+    private Icon getConnectedDeviceIcon(@Nullable List<CachedBluetoothDevice> connectedDevices) {
+        if (connectedDevices != null && !connectedDevices.isEmpty()) {
+            CachedBluetoothDevice device = connectedDevices.get(0);
+            BluetoothDevice btDevice = device.getDevice();
+
+            // Check if Fast Pair product icon URI exists in metadata
+            Uri iconUri = BluetoothUtils.getUriMetaData(btDevice, BluetoothDevice.METADATA_MAIN_ICON);
+            if (iconUri != null) {
+                Drawable cached = mDeviceIconCache.get(iconUri.toString());
+                if (cached != null) {
+                    return new QSTileImpl.DrawableIcon(cached);
+                }
+                loadDeviceIconAsync(iconUri);
+            }
+
+            Pair<Drawable, String> pair = device.getDrawableWithDescription();
+            if (pair != null && pair.first != null) {
+                return new QSTileImpl.DrawableIcon(pair.first);
+            }
+        }
+        return maybeLoadResourceIcon(R.drawable.qs_bluetooth_icon_on);
+    }
+
+    private void loadDeviceIconAsync(@NonNull Uri iconUri) {
+        final String uriStr = iconUri.toString();
+        if (mDeviceIconCache.containsKey(uriStr)) {
+            return;
+        }
+        ThreadUtils.postOnBackgroundThread(() -> {
+            try {
+                try {
+                    mContext.getContentResolver().takePersistableUriPermission(
+                            iconUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (SecurityException ignored) {
+                }
+
+                Bitmap bitmap = MediaStore.Images.Media.getBitmap(
+                        mContext.getContentResolver(), iconUri);
+                if (bitmap == null) {
+                    try (InputStream is = mContext.getContentResolver().openInputStream(iconUri)) {
+                        if (is != null) {
+                            bitmap = BitmapFactory.decodeStream(is);
+                        }
+                    }
+                }
+                if (bitmap != null) {
+                    BitmapDrawable drawable = new BitmapDrawable(mContext.getResources(), bitmap);
+                    mDeviceIconCache.put(uriStr, drawable);
+                    mHandler.post(this::refreshState);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to load device icon from " + iconUri, e);
+            }
+        });
     }
 
     @Override
@@ -416,7 +527,16 @@ public class BluetoothTile extends QSTileImpl<BooleanState> {
 
     private final BluetoothAdapter.OnMetadataChangedListener mMetadataChangedListener =
             (device, key, value) -> {
-                if (key == BluetoothDevice.METADATA_MAIN_BATTERY) refreshState();
+                if (key == BluetoothDevice.METADATA_MAIN_BATTERY
+                        || key == BluetoothDevice.METADATA_UNTETHERED_LEFT_BATTERY
+                        || key == BluetoothDevice.METADATA_UNTETHERED_RIGHT_BATTERY
+                        || key == BluetoothDevice.METADATA_UNTETHERED_CASE_BATTERY
+                        || key == BluetoothDevice.METADATA_MAIN_ICON) {
+                    if (key == BluetoothDevice.METADATA_MAIN_ICON && value != null) {
+                        mDeviceIconCache.remove(new String(value));
+                    }
+                    mHandler.post(BluetoothTile.this::refreshState);
+                }
             };
 
     private final CachedBluetoothDevice.Callback mBatteryChangedCallback = this::refreshState;

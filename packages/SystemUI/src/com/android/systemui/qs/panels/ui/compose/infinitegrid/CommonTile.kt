@@ -308,7 +308,11 @@ fun SmallTileContent(
             )
         }
     } else {
-        Icon(icon = icon, tint = animatedColor, modifier = iconModifier)
+        val isBitmapIcon = loadedDrawable is android.graphics.drawable.BitmapDrawable
+            || loadedDrawable is com.android.settingslib.widget.AdaptiveOutlineDrawable
+            || loadedDrawable is android.graphics.drawable.DrawableWrapper
+        val effectiveTint = if (isBitmapIcon) Color.Unspecified else animatedColor
+        Icon(icon = icon, tint = effectiveTint, modifier = iconModifier)
     }
 }
 

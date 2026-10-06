@@ -32,11 +32,13 @@ import android.nfc.NfcAdapter
 import android.os.Bundle
 import android.os.RemoteException
 import android.os.UserHandle
+import android.bluetooth.BluetoothDevice
 import android.os.Vibrator
 import android.provider.Settings
 import com.android.axion.platform.AxFeatureState
 import com.android.axion.platform.AxPlatformClient
 import com.android.axion.platform.AxPlatformFeature
+import com.android.settingslib.bluetooth.BluetoothUtils
 import com.android.settingslib.bluetooth.LocalBluetoothManager
 import com.android.systemui.broadcast.BroadcastDispatcher
 import com.android.systemui.dagger.SysUISingleton
@@ -488,10 +490,54 @@ class AxPlatformObservers @Inject constructor(
             broadcastBluetoothState(bluetoothController.isBluetoothEnabled)
     }
 
+    private val deviceAttributesCallback = CachedBluetoothDevice.Callback {
+        broadcastBluetoothState(bluetoothController.isBluetoothEnabled)
+    }
+    private val registeredDeviceCallbacks = mutableSetOf<String>()
+
     private fun broadcastBluetoothState(enabled: Boolean) {
         val devices = getAllBluetoothDevices()
         val deviceBundles = ArrayList<Bundle>()
+        var primaryLeftBattery = BluetoothDevice.BATTERY_LEVEL_UNKNOWN
+        var primaryRightBattery = BluetoothDevice.BATTERY_LEVEL_UNKNOWN
+        var primaryCaseBattery = BluetoothDevice.BATTERY_LEVEL_UNKNOWN
+        var primaryIconUri: String? = null
+
         devices.forEach { device ->
+            if (device.isConnected && !registeredDeviceCallbacks.contains(device.address)) {
+                device.registerCallback(deviceAttributesCallback)
+                registeredDeviceCallbacks.add(device.address)
+            }
+
+            val btDevice = device.getDevice()
+            val batteryInfo = device.getBatteryLevelsInfo()
+            val rawLeft = batteryInfo?.leftBatteryLevel ?: BluetoothDevice.BATTERY_LEVEL_UNKNOWN
+            val leftBatt = if (rawLeft > BluetoothDevice.BATTERY_LEVEL_UNKNOWN) rawLeft
+                else BluetoothUtils.getIntMetaData(btDevice, BluetoothDevice.METADATA_UNTETHERED_LEFT_BATTERY)
+
+            val rawRight = batteryInfo?.rightBatteryLevel ?: BluetoothDevice.BATTERY_LEVEL_UNKNOWN
+            val rightBatt = if (rawRight > BluetoothDevice.BATTERY_LEVEL_UNKNOWN) rawRight
+                else BluetoothUtils.getIntMetaData(btDevice, BluetoothDevice.METADATA_UNTETHERED_RIGHT_BATTERY)
+
+            val rawCase = batteryInfo?.caseBatteryLevel ?: BluetoothDevice.BATTERY_LEVEL_UNKNOWN
+            val caseBatt = if (rawCase > BluetoothDevice.BATTERY_LEVEL_UNKNOWN) rawCase
+                else BluetoothUtils.getIntMetaData(btDevice, BluetoothDevice.METADATA_UNTETHERED_CASE_BATTERY)
+
+            val iconUri = BluetoothUtils.getUriMetaData(btDevice, BluetoothDevice.METADATA_MAIN_ICON)?.toString()
+
+            if (device.isConnected() && primaryIconUri == null && iconUri != null) {
+                primaryIconUri = iconUri
+            }
+            if (device.isConnected() && primaryLeftBattery == BluetoothDevice.BATTERY_LEVEL_UNKNOWN && leftBatt > BluetoothDevice.BATTERY_LEVEL_UNKNOWN) {
+                primaryLeftBattery = leftBatt
+            }
+            if (device.isConnected() && primaryRightBattery == BluetoothDevice.BATTERY_LEVEL_UNKNOWN && rightBatt > BluetoothDevice.BATTERY_LEVEL_UNKNOWN) {
+                primaryRightBattery = rightBatt
+            }
+            if (device.isConnected() && primaryCaseBattery == BluetoothDevice.BATTERY_LEVEL_UNKNOWN && caseBatt > BluetoothDevice.BATTERY_LEVEL_UNKNOWN) {
+                primaryCaseBattery = caseBatt
+            }
+
             deviceBundles.add(Bundle().apply {
                 putString("name", device.getName())
                 putString("address", device.getAddress())
@@ -499,6 +545,10 @@ class AxPlatformObservers @Inject constructor(
                 putInt("connectionState", device.getMaxConnectionState())
                 putInt("bondState", device.getBondState())
                 putInt("batteryLevel", device.getBatteryLevel())
+                putInt(AxFeatureState.KEY_BT_BATTERY_LEFT, leftBatt)
+                putInt(AxFeatureState.KEY_BT_BATTERY_RIGHT, rightBatt)
+                putInt(AxFeatureState.KEY_BT_BATTERY_CASE, caseBatt)
+                putString(AxFeatureState.KEY_BT_DEVICE_ICON_URI, iconUri)
             })
         }
         val hasConnected = devices.any { it.isConnected() }
@@ -507,6 +557,10 @@ class AxPlatformObservers @Inject constructor(
             putBoolean("active", enabled)
             putBoolean("hasConnectedDevice", hasConnected)
             putParcelableArrayList("devices", deviceBundles)
+            putInt(AxFeatureState.KEY_BT_BATTERY_LEFT, primaryLeftBattery)
+            putInt(AxFeatureState.KEY_BT_BATTERY_RIGHT, primaryRightBattery)
+            putInt(AxFeatureState.KEY_BT_BATTERY_CASE, primaryCaseBattery)
+            putString(AxFeatureState.KEY_BT_DEVICE_ICON_URI, primaryIconUri)
         })
     }
 

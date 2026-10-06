@@ -65,7 +65,21 @@ class AxPlatformFeatureMapper @Inject constructor(
         AxPlatformFeature.BLUETOOTH -> {
             @Suppress("DEPRECATION")
             val devices = state.getParcelableArrayList<Bundle>("devices")
-            devices?.firstOrNull { it.getBoolean("isConnected") }?.getString("name")
+            val connectedDevice = devices?.firstOrNull { it.getBoolean("isConnected") }
+            val left = state.getInt(AxFeatureState.KEY_BT_BATTERY_LEFT, -1)
+            val right = state.getInt(AxFeatureState.KEY_BT_BATTERY_RIGHT, -1)
+            val caseBatt = state.getInt(AxFeatureState.KEY_BT_BATTERY_CASE, -1)
+
+            val batteryParts = mutableListOf<String>()
+            if (left > -1) batteryParts.add("L $left%")
+            if (right > -1) batteryParts.add("R $right%")
+            if (caseBatt > -1) batteryParts.add("Case $caseBatt%")
+
+            if (batteryParts.isNotEmpty()) {
+                batteryParts.joinToString(" · ")
+            } else {
+                connectedDevice?.getString("name")
+            }
         }
         AxPlatformFeature.HOTSPOT -> {
             val numDevices = state.getInt("numDevices", 0)
